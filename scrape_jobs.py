@@ -3,23 +3,14 @@ import os
 import re
 import time
 from datetime import datetime, timezone, timedelta
-from urllib.parse import urlencode
 from bs4 import BeautifulSoup
 from seleniumbase import SB
 
-API_V5_URL = "https://hk.jobsdb.com/api/jobsearch/v5/search"
-WEB_SEARCH_URL = "https://hk.jobsdb.com/jobs"
-
-SEARCH_CONFIG = {
-    "keywords": "it business analyst",
-    "salaryrange": "40000-50000",
-    "salarytype": "monthly",
-    "daterange": "3",  # 最近 3 日
-    "sortmode": "ListedDate",
-}
+BASE_SEARCH_URL = "https://hk.jobsdb.com/it-business-analyst-jobs"
+SEARCH_QUERY = "daterange=3&salaryrange=40000-&salarytype=monthly&sortmode=ListedDate"
 
 
-def browser_fetch(sb, url, accept="application/json, text/plain, */*"):
+def browser_fetch(sb, url, accept="text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"):
     """喺已通過 Cloudflare 驗證嘅 Chrome 內直接發送同源 fetch() 請求"""
     js = """
     const url = arguments[0];
@@ -105,42 +96,48 @@ def find_jobs_list(obj):
     return []
 
 
-def parse_html_cards(html):
-    """後備方案：直接解析頁面已渲染嘅 Job Cards"""
-    soup = BeautifulSoup(html, "html.parser")
-    cards = soup.select('article[data-automation="normalJob"], article[data-card-type="JobCard"], article')
-    jobs = []
-    for card in cards:
-        job_id = str(card.get("data-job-id") or "")
-        title_el = card.select_one('[data-automation="jobTitle"], h3 a, a[href*="/job/"]')
-        if not title_el:
-            continue
+def extract_dom_jobs(sb):
+    """直接從已渲染嘅瀏覽器 DOM 抽取所有職位卡片"""
+    js = """
+    const results = [];
+    const seen = new Set();
+    const articles = Array.from(document.querySelectorAll('article'));
 
-        title = title_el.get_text(strip=True)
-        href = title_el.get("href", "")
-        if not job_id and "/job/" in href:
-            m = re.search(r"/job/(\d+)", href)
-            if m:
-                job_id = m.group(1)
+    for (const art of articles) {
+        const titleLink = art.querySelector('[data-automation="jobTitle"], a[href*="/job/"]');
+        if (!titleLink) continue;
 
-        company_el = card.select_one('[data-automation="jobCompany"]')
-        salary_el = card.select_one('[data-automation="jobSalary"]')
-        loc_el = card.select_one('[data-automation="jobLocation"]')
-        date_el = card.select_one('[data-automation="jobListingDate"]')
-        teaser_el = card.select_one('[data-automation="jobShortDescription"]')
-        bullets = [li.get_text(strip=True) for li in card.select("ul li") if li.get_text(strip=True)]
+        const href = titleLink.getAttribute('href') || '';
+        const idMatch = href.match(/\\/job\\/(\\d+)/);
+        const jobId = art.getAttribute('data-job-id') || (idMatch ? idMatch[1] : '');
+        if (!jobId || seen.has(jobId)) continue;
+        seen.add(jobId);
 
-        jobs.append({
-            "id": job_id,
-            "title": title,
-            "companyName": company_el.get_text(strip=True) if company_el else "Confidential",
-            "salary": salary_el.get_text(strip=True) if salary_el else "",
-            "location": loc_el.get_text(strip=True) if loc_el else "Hong Kong",
-            "listingDateDisplay": date_el.get_text(strip=True) if date_el else "Recent",
-            "teaser": teaser_el.get_text(strip=True) if teaser_el else "",
-            "bulletPoints": bullets,
-        })
-    return jobs
+        const getText = (sel) => {
+            const el = art.querySelector(sel);
+            return el ? el.innerText.trim() : '';
+        };
+
+        const bullets = Array.from(art.querySelectorAll('ul li'))
+            .map(li => li.innerText.trim())
+            .filter(Boolean);
+
+        results.push({
+            id: jobId,
+            title: titleLink.innerText.trim(),
+            companyName: getText('[data-automation="jobCompany"]') || 'Confidential',
+            salary: getText('[data-automation="jobSalary"]'),
+            location: getText('[data-automation="jobLocation"]') || 'Hong Kong',
+            workType: getText('[data-automation="jobWorkType"]') || 'Full time',
+            listingDateDisplay: getText('[data-automation="jobListingDate"]') || 'Recent',
+            teaser: getText('[data-automation="jobShortDescription"]'),
+            bulletPoints: bullets,
+            rawText: art.innerText.trim()
+        });
+    }
+    return results;
+    """
+    return sb.driver.execute_script(js) or []
 
 
 def normalize_job(item):
@@ -150,7 +147,7 @@ def normalize_job(item):
 
     advertiser = item.get("advertiser") if isinstance(item.get("advertiser"), dict) else {}
     company = item.get("companyName") or advertiser.get("description") or "Confidential"
-    salary = item.get("salary") or item.get("salaryLabel") or "Salary undisclosed (Matched 40k-50k filter)"
+    salary = item.get("salary") or item.get("salaryLabel") or "Salary undisclosed (40k+ filter)"
 
     locations = item.get("locations")
     if isinstance(locations, list) and locations:
@@ -177,6 +174,10 @@ def normalize_job(item):
     teaser = item.get("teaser") or ""
     bullets = item.get("bulletPoints") if isinstance(item.get("bulletPoints"), list) else []
 
+    if not teaser and not bullets and item.get("rawText"):
+        lines = [ln.strip() for ln in item["rawText"].splitlines() if ln.strip()]
+        teaser = " | ".join(lines[:4])
+
     return {
         "id": job_id,
         "title": title,
@@ -193,72 +194,73 @@ def normalize_job(item):
     }
 
 
+def wait_for_jobs_render(sb):
+    """處理 Cloudflare 驗證並等待職位卡片真正載入"""
+    for attempt in range(3):
+        html = sb.get_page_source()
+        if "Just a moment" in html or "challenges.cloudflare.com" in html:
+            print(f"Cloudflare challenge active (attempt {attempt + 1}), clicking...")
+            try:
+                sb.uc_gui_click_captcha()
+            except Exception:
+                pass
+            sb.sleep(4)
+        else:
+            break
+
+    try:
+        sb.wait_for_element('a[href*="/job/"]', timeout=15)
+        sb.sleep(1.5)
+    except Exception:
+        print("Timeout waiting for job links on page.")
+
+
 def main():
     all_jobs = []
     seen_ids = set()
 
-    # 啟動 Anti-Detect Chrome（在 Linux 虛擬螢幕 Xvfb 運行，避開 Headless 偵測）
     with SB(uc=True, xvfb=True, headless=False) as sb:
-        first_page_url = f"{WEB_SEARCH_URL}?{urlencode(SEARCH_CONFIG)}"
-        print(f"Opening {first_page_url} ...")
-        sb.uc_open_with_reconnect(first_page_url, reconnect_time=6)
         sb.driver.set_script_timeout(30)
 
-        # 若仍停留在 Cloudflare 驗證頁，嘗試點擊驗證並多等幾秒
-        page_html = sb.get_page_source()
-        if "Just a moment" in page_html or "challenges.cloudflare.com" in page_html:
-            print("Cloudflare challenge detected, attempting CAPTCHA click...")
-            try:
-                sb.uc_gui_click_captcha()
-            except Exception as e:
-                print(f"CAPTCHA click skipped: {e}")
-            sb.sleep(5)
-            page_html = sb.get_page_source()
-
-        print(f"Loaded page title: {sb.get_title()}")
-
-        # 抓取頭 2 頁
         for page in range(1, 3):
-            items = []
-            api_params = {
-                "siteKey": "HK-Main",
-                "sourcesystem": "houston",
-                "keywords": SEARCH_CONFIG["keywords"],
-                "salaryrange": SEARCH_CONFIG["salaryrange"],
-                "salarytype": SEARCH_CONFIG["salarytype"],
-                "daterange": SEARCH_CONFIG["daterange"],
-                "sortmode": SEARCH_CONFIG["sortmode"],
-                "page": page,
-                "pageSize": 50,
-                "locale": "en-HK",
-            }
-            api_url = f"{API_V5_URL}?{urlencode(api_params)}"
-            res = browser_fetch(sb, api_url)
+            page_url = f"{BASE_SEARCH_URL}?{SEARCH_QUERY}" if page == 1 else f"{BASE_SEARCH_URL}?{SEARCH_QUERY}&page={page}"
+            print(f"[Page {page}] Opening {page_url} ...")
 
-            if res.get("status") == 200:
-                try:
-                    payload = json.loads(res.get("text", "{}"))
-                    items = payload.get("data", [])
-                    print(f"[Page {page}] Fetched {len(items)} jobs via in-browser v5 API")
-                except json.JSONDecodeError:
-                    print(f"[Page {page}] Failed to decode v5 API JSON")
+            if page == 1:
+                sb.uc_open_with_reconnect(page_url, reconnect_time=6)
             else:
-                print(f"[Page {page}] In-browser v5 API status {res.get('status')}, using HTML fallback...")
+                sb.open(page_url)
 
-            # 如果 API 無資料，用已載入嘅頁面 HTML 解析（第 1 頁）
-            if not items and page == 1:
-                redux_data = extract_js_object(page_html, "window.SEEK_REDUX_DATA")
-                if redux_data:
-                    items = find_jobs_list(redux_data)
-                    print(f"[Page 1] Fetched {len(items)} jobs via SEEK_REDUX_DATA")
-                if not items:
-                    items = parse_html_cards(page_html)
-                    print(f"[Page 1] Fetched {len(items)} jobs via HTML cards")
+            wait_for_jobs_render(sb)
+            print(f"[Page {page}] Title: {sb.get_title()}")
 
+            # 1. 先從已渲染嘅頁面 DOM 抽取職位卡片
+            dom_items = extract_dom_jobs(sb)
+            print(f"[Page {page}] DOM extracted {len(dom_items)} jobs")
+
+            # 2. 同時嘗試從 Redux JSON 補充更詳細嘅欄位（例如精確時間戳）
+            redux_map = {}
+            redux_data = extract_js_object(sb.get_page_source(), "window.SEEK_REDUX_DATA")
+            if redux_data:
+                for r_item in find_jobs_list(redux_data):
+                    rid = str(r_item.get("id") or "")
+                    if rid:
+                        redux_map[rid] = r_item
+
+            items = dom_items if dom_items else list(redux_map.values())
             if not items:
                 break
 
             for raw_item in items:
+                jid = str(raw_item.get("id") or "")
+                if jid and jid in redux_map:
+                    # 合併 Redux 嘅精確欄位同 DOM 顯示文字
+                    merged = dict(redux_map[jid])
+                    for k, v in raw_item.items():
+                        if v and not merged.get(k):
+                            merged[k] = v
+                    raw_item = merged
+
                 job = normalize_job(raw_item)
                 if job["id"] and job["id"] in seen_ids:
                     continue
@@ -266,21 +268,20 @@ def main():
                     seen_ids.add(job["id"])
                 all_jobs.append(job)
 
-            if len(items) < 20:
+            if len(items) < 15:
                 break
 
-        # 為頭 25 份職位喺瀏覽器內抓取完整 JD
-        for idx, job in enumerate(all_jobs[:25]):
+        # 為頭 25 份職位抓取完整 JD
+        for job in all_jobs[:25]:
             if not job["id"]:
                 continue
-            jd_res = browser_fetch(
-                sb,
-                f"https://hk.jobsdb.com/job/{job['id']}",
-                accept="text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            )
+            jd_res = browser_fetch(sb, f"https://hk.jobsdb.com/job/{job['id']}")
             if jd_res.get("status") == 200 and jd_res.get("text"):
                 soup = BeautifulSoup(jd_res["text"], "html.parser")
-                jd_block = soup.find(attrs={"data-automation": "jobAdDetails"})
+                jd_block = (
+                    soup.find(attrs={"data-automation": "jobAdDetails"})
+                    or soup.find(attrs={"data-automation": "jobDescription"})
+                )
                 if jd_block:
                     job["fullDescription"] = jd_block.get_text(separator="\n", strip=True)
             time.sleep(0.4)
