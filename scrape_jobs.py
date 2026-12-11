@@ -1,34 +1,47 @@
 import json
+import os
 import re
 import time
 from datetime import datetime, timezone, timedelta
+from urllib.parse import urlencode
 from bs4 import BeautifulSoup
-from curl_cffi import requests
+from seleniumbase import SB
 
 API_V5_URL = "https://hk.jobsdb.com/api/jobsearch/v5/search"
 WEB_SEARCH_URL = "https://hk.jobsdb.com/jobs"
 
-BASE_PARAMS = {
-    "siteKey": "HK-Main",
-    "sourcesystem": "houston",
+SEARCH_CONFIG = {
     "keywords": "it business analyst",
     "salaryrange": "40000-50000",
     "salarytype": "monthly",
     "daterange": "3",  # 最近 3 日
     "sortmode": "ListedDate",
-    "pageSize": 50,
-    "locale": "en-HK",
 }
 
-HEADERS = {
-    "Accept": "application/json, text/html, */*",
-    "Referer": "https://hk.jobsdb.com/jobs",
-    "Accept-Language": "en-HK,en;q=0.9,zh-HK;q=0.8",
-}
+
+def browser_fetch(sb, url, accept="application/json, text/plain, */*"):
+    """喺已通過 Cloudflare 驗證嘅 Chrome 內直接發送同源 fetch() 請求"""
+    js = """
+    const url = arguments[0];
+    const acceptHeader = arguments[1];
+    const callback = arguments[arguments.length - 1];
+    fetch(url, {
+        headers: { 'Accept': acceptHeader },
+        credentials: 'include'
+    })
+    .then(async res => {
+        const text = await res.text();
+        callback({ status: res.status, text: text });
+    })
+    .catch(err => {
+        callback({ status: 0, error: String(err), text: '' });
+    });
+    """
+    return sb.execute_async_script(js, url, accept)
 
 
 def extract_js_object(text, marker):
-    """從 HTML script 標籤中安全抽出 JS Object 並轉成 Python dict"""
+    """從 HTML script 標籤抽出 JS Object"""
     idx = text.find(marker)
     if idx == -1:
         return None
@@ -60,7 +73,6 @@ def extract_js_object(text, marker):
                     try:
                         return json.loads(raw)
                     except json.JSONDecodeError:
-                        # SEEK SSR 偶爾會輸出 JS 嘅 undefined，轉成 JSON null 再試
                         cleaned = re.sub(r":\s*undefined\b", ": null", raw)
                         try:
                             return json.loads(cleaned)
@@ -70,7 +82,7 @@ def extract_js_object(text, marker):
 
 
 def find_jobs_list(obj):
-    """遞迴搜尋 Redux / Next.js JSON 入面嘅職位陣列"""
+    """遞迴尋找 JSON 入面嘅職位陣列"""
     if isinstance(obj, dict):
         for key in ("jobs", "data"):
             val = obj.get(key)
@@ -94,7 +106,7 @@ def find_jobs_list(obj):
 
 
 def parse_html_cards(html):
-    """第三層後備：直接解析搜尋結果網頁嘅 HTML Job Cards"""
+    """後備方案：直接解析頁面已渲染嘅 Job Cards"""
     soup = BeautifulSoup(html, "html.parser")
     cards = soup.select('article[data-automation="normalJob"], article[data-card-type="JobCard"], article')
     jobs = []
@@ -131,84 +143,8 @@ def parse_html_cards(html):
     return jobs
 
 
-def fetch_page_items(session, page):
-    """依次嘗試 v5 API -> 網頁內嵌 Redux JSON -> HTML 卡片解析"""
-    params = dict(BASE_PARAMS, page=page)
-
-    # 1. 嘗試新版 v5 Search API
-    try:
-        resp = session.get(API_V5_URL, params=params, headers=HEADERS, timeout=20)
-        if resp.status_code == 200:
-            payload = resp.json()
-            items = payload.get("data", [])
-            if items:
-                print(f"[Page {page}] Fetched {len(items)} jobs via v5 API")
-                return items
-        else:
-            print(f"[Page {page}] v5 API returned HTTP {resp.status_code}, switching to SSR fallback...")
-    except Exception as e:
-        print(f"[Page {page}] v5 API error ({e}), switching to SSR fallback...")
-
-    # 2. 後備：直接請求網頁版搜尋頁面
-    web_params = {
-        "keywords": BASE_PARAMS["keywords"],
-        "salaryrange": BASE_PARAMS["salaryrange"],
-        "salarytype": BASE_PARAMS["salarytype"],
-        "daterange": BASE_PARAMS["daterange"],
-        "sortmode": BASE_PARAMS["sortmode"],
-        "page": page,
-    }
-    web_headers = dict(HEADERS, Accept="text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-    resp = session.get(WEB_SEARCH_URL, params=web_params, headers=web_headers, timeout=25)
-    resp.raise_for_status()
-    html = resp.text
-
-    # 嘗試抽出 window.SEEK_REDUX_DATA
-    redux_data = extract_js_object(html, "window.SEEK_REDUX_DATA")
-    if redux_data:
-        items = find_jobs_list(redux_data)
-        if items:
-            print(f"[Page {page}] Fetched {len(items)} jobs via SEEK_REDUX_DATA")
-            return items
-
-    # 嘗試抽出 __NEXT_DATA__
-    soup = BeautifulSoup(html, "html.parser")
-    next_script = soup.find("script", id="__NEXT_DATA__")
-    if next_script and next_script.string:
-        try:
-            next_data = json.loads(next_script.string)
-            items = find_jobs_list(next_data)
-            if items:
-                print(f"[Page {page}] Fetched {len(items)} jobs via __NEXT_DATA__")
-                return items
-        except json.JSONDecodeError:
-            pass
-
-    # 3. 最後防線：直接解析 HTML Job Cards
-    items = parse_html_cards(html)
-    print(f"[Page {page}] Fetched {len(items)} jobs via HTML cards")
-    return items
-
-
-def fetch_full_jd(session, job_id):
-    """嘗試抓取單一職位嘅完整 JD 內文"""
-    url = f"https://hk.jobsdb.com/job/{job_id}"
-    web_headers = dict(HEADERS, Accept="text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-    try:
-        resp = session.get(url, headers=web_headers, timeout=15)
-        if resp.status_code != 200:
-            return ""
-        soup = BeautifulSoup(resp.text, "html.parser")
-        jd_block = soup.find(attrs={"data-automation": "jobAdDetails"})
-        if jd_block:
-            return jd_block.get_text(separator="\n", strip=True)
-    except Exception:
-        pass
-    return ""
-
-
 def normalize_job(item):
-    """統一整理不同來源嘅欄位格式"""
+    """統一整理職位欄位"""
     job_id = str(item.get("id") or "")
     title = item.get("title") or "Untitled Role"
 
@@ -258,32 +194,101 @@ def normalize_job(item):
 
 
 def main():
-    session = requests.Session(impersonate="chrome")
     all_jobs = []
     seen_ids = set()
 
-    # 最多抓頭 2 頁（最多 100 份職位）
-    for page in range(1, 3):
-        items = fetch_page_items(session, page)
-        if not items:
-            break
+    # 啟動 Anti-Detect Chrome（在 Linux 虛擬螢幕 Xvfb 運行，避開 Headless 偵測）
+    with SB(uc=True, xvfb=True, headless=False) as sb:
+        sb.set_script_timeout(30)
 
-        for raw_item in items:
-            job = normalize_job(raw_item)
-            if job["id"] and job["id"] in seen_ids:
+        first_page_url = f"{WEB_SEARCH_URL}?{urlencode(SEARCH_CONFIG)}"
+        print(f"Opening {first_page_url} ...")
+        sb.uc_open_with_reconnect(first_page_url, reconnect_time=6)
+
+        # 若仍停留在 Cloudflare 驗證頁，嘗試點擊驗證並多等幾秒
+        page_html = sb.get_page_source()
+        if "Just a moment" in page_html or "challenges.cloudflare.com" in page_html:
+            print("Cloudflare challenge detected, attempting CAPTCHA click...")
+            try:
+                sb.uc_gui_click_captcha()
+            except Exception as e:
+                print(f"CAPTCHA click skipped: {e}")
+            sb.sleep(5)
+            page_html = sb.get_page_source()
+
+        print(f"Loaded page title: {sb.get_title()}")
+
+        # 抓取頭 2 頁
+        for page in range(1, 3):
+            items = []
+            api_params = {
+                "siteKey": "HK-Main",
+                "sourcesystem": "houston",
+                "keywords": SEARCH_CONFIG["keywords"],
+                "salaryrange": SEARCH_CONFIG["salaryrange"],
+                "salarytype": SEARCH_CONFIG["salarytype"],
+                "daterange": SEARCH_CONFIG["daterange"],
+                "sortmode": SEARCH_CONFIG["sortmode"],
+                "page": page,
+                "pageSize": 50,
+                "locale": "en-HK",
+            }
+            api_url = f"{API_V5_URL}?{urlencode(api_params)}"
+            res = browser_fetch(sb, api_url)
+
+            if res.get("status") == 200:
+                try:
+                    payload = json.loads(res.get("text", "{}"))
+                    items = payload.get("data", [])
+                    print(f"[Page {page}] Fetched {len(items)} jobs via in-browser v5 API")
+                except json.JSONDecodeError:
+                    print(f"[Page {page}] Failed to decode v5 API JSON")
+            else:
+                print(f"[Page {page}] In-browser v5 API status {res.get('status')}, using HTML fallback...")
+
+            # 如果 API 無資料，用已載入嘅頁面 HTML 解析（第 1 頁）
+            if not items and page == 1:
+                redux_data = extract_js_object(page_html, "window.SEEK_REDUX_DATA")
+                if redux_data:
+                    items = find_jobs_list(redux_data)
+                    print(f"[Page 1] Fetched {len(items)} jobs via SEEK_REDUX_DATA")
+                if not items:
+                    items = parse_html_cards(page_html)
+                    print(f"[Page 1] Fetched {len(items)} jobs via HTML cards")
+
+            if not items:
+                break
+
+            for raw_item in items:
+                job = normalize_job(raw_item)
+                if job["id"] and job["id"] in seen_ids:
+                    continue
+                if job["id"]:
+                    seen_ids.add(job["id"])
+                all_jobs.append(job)
+
+            if len(items) < 20:
+                break
+
+        # 為頭 25 份職位喺瀏覽器內抓取完整 JD
+        for idx, job in enumerate(all_jobs[:25]):
+            if not job["id"]:
                 continue
-            if job["id"]:
-                seen_ids.add(job["id"])
+            jd_res = browser_fetch(
+                sb,
+                f"https://hk.jobsdb.com/job/{job['id']}",
+                accept="text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            if jd_res.get("status") == 200 and jd_res.get("text"):
+                soup = BeautifulSoup(jd_res["text"], "html.parser")
+                jd_block = soup.find(attrs={"data-automation": "jobAdDetails"})
+                if jd_block:
+                    job["fullDescription"] = jd_block.get_text(separator="\n", strip=True)
+            time.sleep(0.4)
 
-            # 為頭 25 份最新職位抓取完整 JD
-            if len(all_jobs) < 25 and job["id"]:
-                job["fullDescription"] = fetch_full_jd(session, job["id"])
-                time.sleep(0.5)
-
-            all_jobs.append(job)
-
-        if len(items) < 20:
-            break
+    if not all_jobs and os.path.exists("jobs_data.js"):
+        print("Warning: 0 jobs fetched in this run. Keeping existing jobs_data.js untouched.")
+        return
 
     hkt = timezone(timedelta(hours=8))
     updated_at = datetime.now(hkt).strftime("%Y-%m-%d %H:%M HKT")
