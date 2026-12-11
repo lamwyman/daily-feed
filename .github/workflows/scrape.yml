@@ -4,7 +4,6 @@ on:
   schedule:
     # 每 2 小時執行一次（香港時間 00:15, 02:15, 04:15 ... 22:15）
     - cron: '15 */2 * * *'
-  # 保留手動觸發按鈕，方便隨時測試
   workflow_dispatch:
 
 permissions:
@@ -24,7 +23,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install curl_cffi beautifulsoup4
+          pip install seleniumbase beautifulsoup4
 
       - name: Run JobsDB scraper
         run: python scrape_jobs.py
