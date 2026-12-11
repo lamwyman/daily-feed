@@ -3,101 +3,58 @@ import os
 import re
 import time
 from datetime import datetime, timezone, timedelta
+import requests
 from bs4 import BeautifulSoup
 from seleniumbase import SB
 
+CHALICE_API_URL = "https://chalice-search-api.cloud.seek.com.au/search"
 BASE_SEARCH_URL = "https://hk.jobsdb.com/it-business-analyst-jobs"
 SEARCH_QUERY = "daterange=3&salaryrange=40000-&salarytype=monthly&sortmode=ListedDate"
 
 
-def browser_fetch(sb, url, accept="text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"):
-    """喺已通過 Cloudflare 驗證嘅 Chrome 內直接發送同源 fetch() 請求"""
-    js = """
-    const url = arguments[0];
-    const acceptHeader = arguments[1];
-    const callback = arguments[arguments.length - 1];
-    fetch(url, {
-        headers: { 'Accept': acceptHeader },
-        credentials: 'include'
-    })
-    .then(async res => {
-        const text = await res.text();
-        callback({ status: res.status, text: text });
-    })
-    .catch(err => {
-        callback({ status: 0, error: String(err), text: '' });
-    });
-    """
-    return sb.driver.execute_async_script(js, url, accept)
+def fetch_via_chalice_api():
+    """直接請求 SEEK 底層 AWS 搜尋接口，嘗試繞過 hk.jobsdb.com 嘅 Cloudflare 前端"""
+    all_items = []
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Origin": "https://hk.jobsdb.com",
+        "Referer": "https://hk.jobsdb.com/",
+    }
 
+    for page in range(1, 3):
+        params = {
+            "siteKey": "HK-Main",
+            "sourcesystem": "houston",
+            "keywords": "it business analyst",
+            "salaryrange": "40000-",
+            "salarytype": "monthly",
+            "daterange": "3",
+            "sortmode": "ListedDate",
+            "page": page,
+            "pageSize": 50,
+            "locale": "en-HK",
+        }
+        try:
+            resp = requests.get(CHALICE_API_URL, params=params, headers=headers, timeout=20)
+            print(f"[Chalice API Page {page}] HTTP {resp.status_code}")
+            if resp.status_code != 200:
+                break
+            data = resp.json().get("data", [])
+            if not data:
+                break
+            all_items.extend(data)
+            if len(data) < 50:
+                break
+        except Exception as e:
+            print(f"[Chalice API Page {page}] Error: {e}")
+            break
 
-def extract_js_object(text, marker):
-    """從 HTML script 標籤抽出 JS Object"""
-    idx = text.find(marker)
-    if idx == -1:
-        return None
-    start = text.find("{", idx + len(marker))
-    if start == -1:
-        return None
-
-    depth = 0
-    in_str = False
-    escape = False
-    for i in range(start, len(text)):
-        ch = text[i]
-        if in_str:
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_str = False
-        else:
-            if ch == '"':
-                in_str = True
-            elif ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    raw = text[start : i + 1]
-                    try:
-                        return json.loads(raw)
-                    except json.JSONDecodeError:
-                        cleaned = re.sub(r":\s*undefined\b", ": null", raw)
-                        try:
-                            return json.loads(cleaned)
-                        except json.JSONDecodeError:
-                            return None
-    return None
-
-
-def find_jobs_list(obj):
-    """遞迴尋找 JSON 入面嘅職位陣列"""
-    if isinstance(obj, dict):
-        for key in ("jobs", "data"):
-            val = obj.get(key)
-            if (
-                isinstance(val, list)
-                and val
-                and isinstance(val[0], dict)
-                and ("title" in val[0] or "id" in val[0])
-            ):
-                return val
-        for v in obj.values():
-            found = find_jobs_list(v)
-            if found:
-                return found
-    elif isinstance(obj, list):
-        for item in obj:
-            found = find_jobs_list(item)
-            if found:
-                return found
-    return []
+    return all_items
 
 
 def extract_dom_jobs(sb):
-    """直接從已渲染嘅瀏覽器 DOM 抽取所有職位卡片"""
+    """從已渲染嘅瀏覽器 DOM 抽取職位卡片"""
     js = """
     const results = [];
     const seen = new Set();
@@ -111,7 +68,7 @@ def extract_dom_jobs(sb):
         const idMatch = href.match(/\\/job\\/(\\d+)/);
         const jobId = art.getAttribute('data-job-id') || (idMatch ? idMatch[1] : '');
         if (!jobId || seen.has(jobId)) continue;
-        seen.add(jobId);
+        seen.add(id);
 
         const getText = (sel) => {
             const el = art.querySelector(sel);
@@ -138,6 +95,40 @@ def extract_dom_jobs(sb):
     return results;
     """
     return sb.driver.execute_script(js) or []
+
+
+def fetch_via_browser():
+    """後備方案：使用 SeleniumBase Turnstile solver 抓網頁"""
+    items = []
+    with SB(uc=True, xvfb=True, headless=False) as sb:
+        page_url = f"{BASE_SEARCH_URL}?{SEARCH_QUERY}"
+        print(f"[Browser] Opening {page_url} ...")
+        sb.uc_open_with_reconnect(page_url, reconnect_time=6)
+
+        for attempt in range(3):
+            html = sb.get_page_source()
+            if "Just a moment" in html or "challenges.cloudflare.com" in html:
+                print(f"[Browser] Cloudflare active (attempt {attempt + 1}), solving...")
+                try:
+                    sb.uc_gui_handle_captcha()
+                except Exception:
+                    try:
+                        sb.uc_gui_click_captcha()
+                    except Exception:
+                        pass
+                sb.sleep(5)
+            else:
+                break
+
+        print(f"[Browser] Final title: {sb.get_title()}")
+        try:
+            sb.wait_for_element('a[href*="/job/"]', timeout=12)
+            sb.sleep(1.5)
+            items = extract_dom_jobs(sb)
+        except Exception:
+            print("[Browser] Blocked by Cloudflare Turnstile on Azure IP.")
+
+    return items
 
 
 def normalize_job(item):
@@ -174,9 +165,15 @@ def normalize_job(item):
     teaser = item.get("teaser") or ""
     bullets = item.get("bulletPoints") if isinstance(item.get("bulletPoints"), list) else []
 
-    if not teaser and not bullets and item.get("rawText"):
-        lines = [ln.strip() for ln in item["rawText"].splitlines() if ln.strip()]
-        teaser = " | ".join(lines[:4])
+    # 組合重點摘要作為閱讀視窗內容
+    desc_lines = []
+    if teaser:
+        desc_lines.append(teaser)
+    if bullets:
+        desc_lines.append("\nKey Highlights:")
+        desc_lines.extend(f"• {b}" for b in bullets)
+    if not desc_lines and item.get("rawText"):
+        desc_lines.append(item["rawText"])
 
     return {
         "id": job_id,
@@ -189,102 +186,25 @@ def normalize_job(item):
         "postedDate": posted_iso,
         "teaser": teaser,
         "bulletPoints": bullets,
-        "fullDescription": "",
+        "fullDescription": "\n".join(desc_lines),
         "url": f"https://hk.jobsdb.com/job/{job_id}" if job_id else "",
     }
 
 
-def wait_for_jobs_render(sb):
-    """處理 Cloudflare 驗證並等待職位卡片真正載入"""
-    for attempt in range(3):
-        html = sb.get_page_source()
-        if "Just a moment" in html or "challenges.cloudflare.com" in html:
-            print(f"Cloudflare challenge active (attempt {attempt + 1}), clicking...")
-            try:
-                sb.uc_gui_click_captcha()
-            except Exception:
-                pass
-            sb.sleep(4)
-        else:
-            break
-
-    try:
-        sb.wait_for_element('a[href*="/job/"]', timeout=15)
-        sb.sleep(1.5)
-    except Exception:
-        print("Timeout waiting for job links on page.")
-
-
 def main():
+    raw_items = fetch_via_chalice_api()
+    if not raw_items:
+        raw_items = fetch_via_browser()
+
     all_jobs = []
     seen_ids = set()
-
-    with SB(uc=True, xvfb=True, headless=False) as sb:
-        sb.driver.set_script_timeout(30)
-
-        for page in range(1, 3):
-            page_url = f"{BASE_SEARCH_URL}?{SEARCH_QUERY}" if page == 1 else f"{BASE_SEARCH_URL}?{SEARCH_QUERY}&page={page}"
-            print(f"[Page {page}] Opening {page_url} ...")
-
-            if page == 1:
-                sb.uc_open_with_reconnect(page_url, reconnect_time=6)
-            else:
-                sb.open(page_url)
-
-            wait_for_jobs_render(sb)
-            print(f"[Page {page}] Title: {sb.get_title()}")
-
-            # 1. 先從已渲染嘅頁面 DOM 抽取職位卡片
-            dom_items = extract_dom_jobs(sb)
-            print(f"[Page {page}] DOM extracted {len(dom_items)} jobs")
-
-            # 2. 同時嘗試從 Redux JSON 補充更詳細嘅欄位（例如精確時間戳）
-            redux_map = {}
-            redux_data = extract_js_object(sb.get_page_source(), "window.SEEK_REDUX_DATA")
-            if redux_data:
-                for r_item in find_jobs_list(redux_data):
-                    rid = str(r_item.get("id") or "")
-                    if rid:
-                        redux_map[rid] = r_item
-
-            items = dom_items if dom_items else list(redux_map.values())
-            if not items:
-                break
-
-            for raw_item in items:
-                jid = str(raw_item.get("id") or "")
-                if jid and jid in redux_map:
-                    # 合併 Redux 嘅精確欄位同 DOM 顯示文字
-                    merged = dict(redux_map[jid])
-                    for k, v in raw_item.items():
-                        if v and not merged.get(k):
-                            merged[k] = v
-                    raw_item = merged
-
-                job = normalize_job(raw_item)
-                if job["id"] and job["id"] in seen_ids:
-                    continue
-                if job["id"]:
-                    seen_ids.add(job["id"])
-                all_jobs.append(job)
-
-            if len(items) < 15:
-                break
-
-        # 為頭 25 份職位抓取完整 JD
-        for job in all_jobs[:25]:
-            if not job["id"]:
-                continue
-            jd_res = browser_fetch(sb, f"https://hk.jobsdb.com/job/{job['id']}")
-            if jd_res.get("status") == 200 and jd_res.get("text"):
-                soup = BeautifulSoup(jd_res["text"], "html.parser")
-                jd_block = (
-                    soup.find(attrs={"data-automation": "jobAdDetails"})
-                    or soup.find(attrs={"data-automation": "jobDescription"})
-                )
-                if jd_block:
-                    job["fullDescription"] = jd_block.get_text(separator="\n", strip=True)
-            time.sleep(0.4)
+    for raw in raw_items:
+        job = normalize_job(raw)
+        if job["id"] and job["id"] in seen_ids:
+            continue
+        if job["id"]:
+            seen_ids.add(job["id"])
+        all_jobs.append(job)
 
     if not all_jobs and os.path.exists("jobs_data.js"):
         print("Warning: 0 jobs fetched in this run. Keeping existing jobs_data.js untouched.")
